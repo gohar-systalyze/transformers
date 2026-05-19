@@ -145,6 +145,18 @@ class PagedAttentionCache:
         self.num_key_value_heads: int = kv_heads if kv_heads is not None else config.num_attention_heads
         head_dim = getattr(config, "head_dim", None)
         self.head_dim: int = head_dim if head_dim is not None else config.hidden_size // config.num_attention_heads
+        # MLA support (e.g. DeepSeek-V2/V3): K and V can have different head dimensions.
+        # K stores nope+rope (`qk_head_dim`) while V stores `v_head_dim`. Fall back to a
+        # single `head_dim` for models without these config fields.
+        qk_nope = getattr(config, "qk_nope_head_dim", None)
+        qk_rope = getattr(config, "qk_rope_head_dim", None)
+        v_dim = getattr(config, "v_head_dim", None)
+        if qk_nope is not None and qk_rope is not None and v_dim is not None:
+            self.k_head_dim: int = qk_nope + qk_rope
+            self.v_head_dim: int = v_dim
+        else:
+            self.k_head_dim = self.head_dim
+            self.v_head_dim = self.head_dim
 
         # Extract cache dimensions. Default used to be 32, now it's 256 to be compatible with flash_with_kvcache.
         self.block_size = continuous_batching_config.block_size
@@ -182,8 +194,10 @@ class PagedAttentionCache:
                 )
             self.num_key_value_heads //= tp_size
 
-        # Infer number of blocks and max batch tokens
-        page_size = self.head_dim * self.num_key_value_heads
+        # Infer number of blocks and max batch tokens. For memory accounting use the
+        # larger of K vs V head dim — the cache pages are sized to whichever side is
+        # bigger (equal for non-MLA models).
+        page_size = max(self.k_head_dim, self.v_head_dim) * self.num_key_value_heads
 
         if is_flash_attention_requested(self.config):
             num_attention_masks = 0  # only used to compute the default memory footprint args
@@ -252,11 +266,14 @@ class PagedAttentionCache:
         # sentinel index (marks the spot of a new token in the read indices) and one for the trash index (for padding,
         # block is never used so writes are silently discarded)
         self.cache_shape = ((num_blocks + 2) * self.block_size, self.num_key_value_heads, self.head_dim)
+        # Separate K/V cache shapes for MLA support (K head dim may differ from V).
+        self.k_cache_shape = ((num_blocks + 2) * self.block_size, self.num_key_value_heads, self.k_head_dim)
+        self.v_cache_shape = ((num_blocks + 2) * self.block_size, self.num_key_value_heads, self.v_head_dim)
         self.sentinel_index = self.cache_shape[0] - 1
         self.trash_index = self.sentinel_index - 1
         for _ in range(group_size):
-            new_layer_key_cache = torch.empty(self.cache_shape, dtype=self.dtype, device=self.device)
-            new_layer_value_cache = torch.empty(self.cache_shape, dtype=self.dtype, device=self.device)
+            new_layer_key_cache = torch.empty(self.k_cache_shape, dtype=self.dtype, device=self.device)
+            new_layer_value_cache = torch.empty(self.v_cache_shape, dtype=self.dtype, device=self.device)
             torch._dynamo.mark_static_address(new_layer_key_cache)
             torch._dynamo.mark_static_address(new_layer_value_cache)
             self.key_cache.append(new_layer_key_cache)
@@ -497,8 +514,8 @@ class PagedAttentionCache:
         source_blocks = torch.tensor(list_source_blocks, device=self.device, dtype=torch.int32)
         forked_blocks = torch.tensor(list_forked_blocks, device=self.device, dtype=torch.int32)
         for key_cache, value_cache in zip(self.key_cache, self.value_cache):
-            key_cache = key_cache.view(-1, self.block_size, self.num_key_value_heads, self.head_dim)
-            value_cache = value_cache.view(-1, self.block_size, self.num_key_value_heads, self.head_dim)
+            key_cache = key_cache.view(-1, self.block_size, self.num_key_value_heads, self.k_head_dim)
+            value_cache = value_cache.view(-1, self.block_size, self.num_key_value_heads, self.v_head_dim)
             key_cache[forked_blocks] = key_cache[source_blocks]
             value_cache[forked_blocks] = value_cache[source_blocks]
         # FIXME: consolidate the cache into a single tensor of shape (group_size, 2, *self.k_or_v_cache_shape)
